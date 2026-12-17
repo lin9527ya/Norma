@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 )
@@ -37,16 +38,28 @@ func runLS(_ context.Context, input json.RawMessage, tc *ToolContext) (Result, e
 	}
 	dir := tc.WorkingDir
 	if in.Path != "" {
-		resolved, err := resolvePath(tc, in.Path)
-		if err != nil {
-			return Errorf(fmt.Sprintf("Error: %v", err)), nil
-		}
-		dir = resolved
+		dir = in.Path
 	}
 	if dir == "" {
 		dir = "."
 	}
-	entries, err := os.ReadDir(dir)
+	target, resolvedDir, err := resolveRooted(tc, dir)
+	if err != nil {
+		return Errorf(fmt.Sprintf("Error: %v", err)), nil
+	}
+	defer target.close()
+	dir = resolvedDir
+	var entries []os.DirEntry
+	if target != nil {
+		f, oerr := target.root.Open(target.rel)
+		if oerr != nil {
+			return Errorf(fmt.Sprintf("Error listing %s: %v", in.Path, oerr)), nil
+		}
+		entries, err = f.ReadDir(-1)
+		_ = f.Close()
+	} else {
+		entries, err = os.ReadDir(dir)
+	}
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error listing %s: %v", in.Path, err)), nil
 	}
@@ -66,7 +79,11 @@ func runLS(_ context.Context, input json.RawMessage, tc *ToolContext) (Result, e
 			continue
 		}
 		var size int64
-		if info, err := e.Info(); err == nil {
+		if target != nil {
+			if info, err := target.root.Stat(filepath.ToSlash(filepath.Join(target.rel, e.Name()))); err == nil {
+				size = info.Size()
+			}
+		} else if info, err := e.Info(); err == nil {
 			size = info.Size()
 		}
 		fmt.Fprintf(&b, "%s\t%d bytes\n", e.Name(), size)

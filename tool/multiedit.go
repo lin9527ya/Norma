@@ -55,11 +55,17 @@ func runMultiEdit(_ context.Context, input json.RawMessage, tc *ToolContext) (Re
 	if len(in.Edits) == 0 {
 		return Errorf("Error: no edits provided"), nil
 	}
-	path, err := resolvePath(tc, in.FilePath)
+	target, path, err := resolveRooted(tc, in.FilePath)
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error: %v", err)), nil
 	}
-	data, err := os.ReadFile(path)
+	defer target.close()
+	var data []byte
+	if target != nil {
+		data, err = target.root.ReadFile(target.rel)
+	} else {
+		data, err = os.ReadFile(path)
+	}
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
 	}
@@ -83,7 +89,11 @@ func runMultiEdit(_ context.Context, input json.RawMessage, tc *ToolContext) (Re
 		}
 		total += count
 	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+	if target != nil {
+		if err := target.root.WriteFile(target.rel, []byte(content), 0o644); err != nil {
+			return Errorf(fmt.Sprintf("Error writing %s: %v", in.FilePath, err)), nil
+		}
+	} else if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		return Errorf(fmt.Sprintf("Error writing %s: %v", in.FilePath, err)), nil
 	}
 	return Text(fmt.Sprintf("Applied %d edits to %s (%d replacement(s))", len(in.Edits), in.FilePath, total)), nil

@@ -43,20 +43,29 @@ func runRead(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	if err := json.Unmarshal(input, &in); err != nil {
 		return Result{}, err
 	}
-	path, err := resolvePath(tc, in.FilePath)
+	target, path, err := resolveRooted(tc, in.FilePath)
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error: %v", err)), nil
 	}
-	info, err := os.Stat(path)
+	defer target.close()
+	var info os.FileInfo
+	var data []byte
+	if target != nil {
+		info, err = target.root.Stat(target.rel)
+		if err == nil {
+			data, err = target.root.ReadFile(target.rel)
+		}
+	} else {
+		info, err = os.Stat(path)
+		if err == nil {
+			data, err = os.ReadFile(path)
+		}
+	}
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
 	}
 	if info.IsDir() {
 		return Errorf(fmt.Sprintf("Error: %s is a directory, not a file. Use LS or Glob to list its contents.", in.FilePath)), nil
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
 	}
 	if isBinary(data) {
 		return Text(fmt.Sprintf("[binary file %s not shown — %d bytes]", in.FilePath, len(data))), nil
@@ -171,24 +180,53 @@ func runWrite(_ context.Context, input json.RawMessage, tc *ToolContext) (Result
 	if err := json.Unmarshal(input, &in); err != nil {
 		return Result{}, err
 	}
-	path, err := resolvePath(tc, in.FilePath)
+	target, path, err := resolveRooted(tc, in.FilePath)
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error: %v", err)), nil
 	}
+	defer target.close()
 	existed := false
-	if info, err := os.Stat(path); err == nil {
-		if info.IsDir() {
-			return Errorf(fmt.Sprintf("Error: %s is an existing directory, not a file.", in.FilePath)), nil
+	var statErr error
+	if target != nil {
+		var info os.FileInfo
+		info, statErr = target.root.Stat(target.rel)
+		if statErr == nil {
+			if info.IsDir() {
+				return Errorf(fmt.Sprintf("Error: %s is an existing directory, not a file.", in.FilePath)), nil
+			}
+			existed = true
 		}
-		existed = true
-	}
-	if dir := filepath.Dir(path); dir != "" {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return Errorf(fmt.Sprintf("Error creating directory: %v", err)), nil
+	} else {
+		var info os.FileInfo
+		info, statErr = os.Stat(path)
+		if statErr == nil {
+			if info.IsDir() {
+				return Errorf(fmt.Sprintf("Error: %s is an existing directory, not a file.", in.FilePath)), nil
+			}
+			existed = true
 		}
 	}
-	if err := os.WriteFile(path, []byte(in.Content), 0o644); err != nil {
-		return Errorf(fmt.Sprintf("Error writing %s: %v", in.FilePath, err)), nil
+	if !os.IsNotExist(statErr) && statErr != nil {
+		return Errorf(fmt.Sprintf("Error writing %s: %v", in.FilePath, statErr)), nil
+	}
+	if target != nil {
+		if dir := filepath.ToSlash(filepath.Dir(target.rel)); dir != "." && dir != "" {
+			if err := target.root.MkdirAll(dir, 0o755); err != nil {
+				return Errorf(fmt.Sprintf("Error creating directory: %v", err)), nil
+			}
+		}
+		if err := target.root.WriteFile(target.rel, []byte(in.Content), 0o644); err != nil {
+			return Errorf(fmt.Sprintf("Error writing %s: %v", in.FilePath, err)), nil
+		}
+	} else {
+		if dir := filepath.Dir(path); dir != "" {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return Errorf(fmt.Sprintf("Error creating directory: %v", err)), nil
+			}
+		}
+		if err := os.WriteFile(path, []byte(in.Content), 0o644); err != nil {
+			return Errorf(fmt.Sprintf("Error writing %s: %v", in.FilePath, err)), nil
+		}
 	}
 	verb := "Created"
 	if existed {
@@ -230,11 +268,17 @@ func runEdit(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	if in.OldString == in.NewString {
 		return Errorf("Error: old_string and new_string are identical"), nil
 	}
-	path, err := resolvePath(tc, in.FilePath)
+	target, path, err := resolveRooted(tc, in.FilePath)
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error: %v", err)), nil
 	}
-	data, err := os.ReadFile(path)
+	defer target.close()
+	var data []byte
+	if target != nil {
+		data, err = target.root.ReadFile(target.rel)
+	} else {
+		data, err = os.ReadFile(path)
+	}
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
 	}
@@ -252,7 +296,11 @@ func runEdit(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	} else {
 		updated = strings.Replace(content, in.OldString, in.NewString, 1)
 	}
-	if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
+	if target != nil {
+		if err := target.root.WriteFile(target.rel, []byte(updated), 0o644); err != nil {
+			return Errorf(fmt.Sprintf("Error writing %s: %v", in.FilePath, err)), nil
+		}
+	} else if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
 		return Errorf(fmt.Sprintf("Error writing %s: %v", in.FilePath, err)), nil
 	}
 	return Text(fmt.Sprintf("Edited %s (%d replacement(s))", in.FilePath, count)), nil

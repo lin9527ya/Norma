@@ -45,43 +45,70 @@ func runGlob(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	}
 	root := tc.WorkingDir
 	if in.Path != "" {
-		resolved, err := resolvePath(tc, in.Path)
-		if err != nil {
-			return Errorf(fmt.Sprintf("Error: %v", err)), nil
-		}
-		root = resolved
+		root = in.Path
 	}
 	if root == "" {
 		root = "."
 	}
+	target, resolvedRoot, err := resolveRooted(tc, root)
+	if err != nil {
+		return Errorf(fmt.Sprintf("Error: %v", err)), nil
+	}
+	defer target.close()
+	root = resolvedRoot
 	type match struct {
 		path string
 		mod  int64
 	}
 	var matches []match
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
+	if target != nil {
+		baseRel := target.rel
+		if baseRel == "." {
+			baseRel = ""
 		}
-		if d.IsDir() {
-			if skipDirs[d.Name()] {
-				return filepath.SkipDir
+		_ = walkRoot(target.root, target.rel, func(child string, d fs.DirEntry) error {
+			if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
+			rel := child
+			if baseRel != "" {
+				rel = strings.TrimPrefix(child, baseRel+"/")
+			}
+			if matchGlob(in.Pattern, rel) {
+				var mod int64
+				if info, e := target.root.Stat(child); e == nil {
+					mod = info.ModTime().UnixNano()
+				}
+				matches = append(matches, match{filepath.Join(root, filepath.FromSlash(rel)), mod})
 			}
 			return nil
-		}
-		rel, rerr := filepath.Rel(root, p)
-		if rerr != nil {
-			rel = p
-		}
-		if matchGlob(in.Pattern, rel) {
-			var mod int64
-			if info, e := d.Info(); e == nil {
-				mod = info.ModTime().UnixNano()
+		})
+	}
+	if target == nil {
+		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
 			}
-			matches = append(matches, match{p, mod})
-		}
-		return nil
-	})
+			if d.IsDir() {
+				if skipDirs[d.Name()] {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			rel, rerr := filepath.Rel(root, p)
+			if rerr != nil {
+				rel = p
+			}
+			if matchGlob(in.Pattern, rel) {
+				var mod int64
+				if info, e := d.Info(); e == nil {
+					mod = info.ModTime().UnixNano()
+				}
+				matches = append(matches, match{p, mod})
+			}
+			return nil
+		})
+	}
 	sort.Slice(matches, func(i, j int) bool { return matches[i].mod > matches[j].mod })
 	if len(matches) == 0 {
 		return Text("No files found"), nil
@@ -211,15 +238,17 @@ func runGrep(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	}
 	root := tc.WorkingDir
 	if in.Path != "" {
-		resolved, err := resolvePath(tc, in.Path)
-		if err != nil {
-			return Errorf(fmt.Sprintf("Error: %v", err)), nil
-		}
-		root = resolved
+		root = in.Path
 	}
 	if root == "" {
 		root = "."
 	}
+	target, resolvedRoot, err := resolveRooted(tc, root)
+	if err != nil {
+		return Errorf(fmt.Sprintf("Error: %v", err)), nil
+	}
+	defer target.close()
+	root = resolvedRoot
 	mode := in.OutputMode
 	if mode == "" {
 		mode = "files_with_matches"
@@ -244,45 +273,108 @@ func runGrep(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 
 	typeGlobs := rgTypeGlobs(in.Type)
 	var results []grepHit
-	scan := func(p, base string) {
-		fh := scanFile(p, base, re, mode, showLines, in.Multiline, before, after)
-		if fh != nil {
-			results = append(results, *fh)
+	if target != nil {
+		baseRel := target.rel
+		if baseRel == "." {
+			baseRel = ""
 		}
-	}
-	info, statErr := os.Stat(root)
-	if statErr != nil {
-		return Errorf(fmt.Sprintf("Error: %v", statErr)), nil
-	}
-	if info.IsDir() {
-		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return nil
+		displayBase := root
+		if baseRel != "" {
+			displayBase = filepath.Dir(root)
+		}
+		scanRootEntry := func(child string, e fs.DirEntry) {
+			if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+				return
 			}
-			if d.IsDir() {
-				if skipDirs[d.Name()] {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			base := filepath.Base(p)
+			base := filepath.Base(child)
 			if in.Glob != "" {
 				if ok, _ := filepath.Match(in.Glob, base); !ok {
-					return nil
+					return
 				}
 			}
 			if len(typeGlobs) > 0 && !matchAnyGlob(typeGlobs, base) {
+				return
+			}
+			rel := child
+			if baseRel != "" {
+				rel = strings.TrimPrefix(child, baseRel+"/")
+			}
+			display := filepath.Join(displayBase, filepath.FromSlash(rel))
+			if err := guardPath(display); err != nil {
+				return
+			}
+			data, rerr := target.root.ReadFile(child)
+			if rerr != nil {
+				return
+			}
+			if fh := scanFileData(display, root, data, re, mode, showLines, in.Multiline, before, after); fh != nil {
+				results = append(results, *fh)
+			}
+		}
+		info, statErr := target.root.Stat(target.rel)
+		if statErr != nil {
+			return Errorf(fmt.Sprintf("Error: %v", statErr)), nil
+		}
+		if info.IsDir() {
+			_ = walkRoot(target.root, target.rel, func(child string, e fs.DirEntry) error {
+				scanRootEntry(child, e)
 				return nil
+			})
+		} else {
+			// single-file search
+			display := root
+			if err := guardPath(display); err == nil {
+				if data, rerr := target.root.ReadFile(target.rel); rerr == nil {
+					if fh := scanFileData(display, filepath.Dir(root), data, re, mode, showLines, in.Multiline, before, after); fh != nil {
+						results = append(results, *fh)
+					}
+				}
 			}
-			if err := guardPath(p); err != nil {
-				return nil // 跳过被 guard 拒绝的文件（不打断整次搜索）
-			}
-			scan(p, root)
-			return nil
-		})
-	} else {
-		scan(root, filepath.Dir(root))
+		}
+		goto grepDone
 	}
+	{
+		scan := func(p, base string) {
+			fh := scanFile(p, base, re, mode, showLines, in.Multiline, before, after)
+			if fh != nil {
+				results = append(results, *fh)
+			}
+		}
+		info, statErr := os.Stat(root)
+		if statErr != nil {
+			return Errorf(fmt.Sprintf("Error: %v", statErr)), nil
+		}
+		if info.IsDir() {
+			_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+				if err != nil {
+					return nil
+				}
+				if d.IsDir() {
+					if skipDirs[d.Name()] {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				base := filepath.Base(p)
+				if in.Glob != "" {
+					if ok, _ := filepath.Match(in.Glob, base); !ok {
+						return nil
+					}
+				}
+				if len(typeGlobs) > 0 && !matchAnyGlob(typeGlobs, base) {
+					return nil
+				}
+				if err := guardPath(p); err != nil {
+					return nil // 跳过被 guard 拒绝的文件（不打断整次搜索）
+				}
+				scan(p, root)
+				return nil
+			})
+		} else {
+			scan(root, filepath.Dir(root))
+		}
+	}
+grepDone:
 	if len(results) == 0 {
 		return Text("No matches found"), nil
 	}
@@ -394,7 +486,14 @@ type grepHit struct {
 
 func scanFile(path, base string, re *regexp.Regexp, mode string, showLines, multiline bool, before, after int) *grepHit {
 	data, err := os.ReadFile(path)
-	if err != nil || isBinary(data) {
+	if err != nil {
+		return nil
+	}
+	return scanFileData(path, base, data, re, mode, showLines, multiline, before, after)
+}
+
+func scanFileData(path, base string, data []byte, re *regexp.Regexp, mode string, showLines, multiline bool, before, after int) *grepHit {
+	if isBinary(data) {
 		return nil
 	}
 	rel := path
