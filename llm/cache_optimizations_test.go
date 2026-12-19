@@ -323,7 +323,7 @@ func TestAnthropicRollingSkipsEphemeralTailBlocks(t *testing.T) {
 	}
 }
 
-func TestAnthropicCacheTTL1hOnStaticPrefixOnly(t *testing.T) {
+func TestAnthropicCacheTTL1hOnAllBreakpoints(t *testing.T) {
 	p := &anthropicProvider{cfg: Config{Model: "m", CacheBreakpoints: "rolling", CacheTTL: "1h"}}
 	raw, err := p.buildBody(CompletionRequest{
 		System:          []string{"static", "dyn"},
@@ -347,11 +347,26 @@ func TestAnthropicCacheTTL1hOnStaticPrefixOnly(t *testing.T) {
 	toolCC, _ := parsed.Tools[0]["cache_control"].(map[string]any)
 	sysCC, _ := parsed.System[0]["cache_control"].(map[string]any)
 	msgCC, _ := parsed.Messages[0].Content[0]["cache_control"].(map[string]any)
-	if toolCC["ttl"] != "1h" || sysCC["ttl"] != "1h" {
-		t.Fatalf("expected 1h TTL on static tools/system, got tool=%v sys=%v", toolCC, sysCC)
+	if toolCC["ttl"] != "1h" || sysCC["ttl"] != "1h" || msgCC["ttl"] != "1h" {
+		t.Fatalf("expected 1h TTL on rolling system/tools/messages, got tool=%v sys=%v msg=%v", toolCC, sysCC, msgCC)
 	}
-	if _, hasTTL := msgCC["ttl"]; hasTTL || msgCC["type"] != "ephemeral" {
-		t.Fatalf("expected default 5m ephemeral without ttl on rolling message breakpoint, got %v", msgCC)
+
+	// Unset TTL keeps the default 5m ephemeral breakpoints everywhere.
+	pDefault := &anthropicProvider{cfg: Config{Model: "m", CacheBreakpoints: "rolling"}}
+	rawDef, err := pDefault.buildBody(CompletionRequest{
+		System:          []string{"static", "dyn"},
+		DynamicBoundary: 1,
+		Tools:           []ToolSchema{{Name: "Bash", InputSchema: map[string]any{"type": "object"}}},
+		Messages:        []Message{UserText("u0"), UserText("u1")},
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(rawDef, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if sysCC, _ := parsed.System[0]["cache_control"].(map[string]any); sysCC["type"] != "ephemeral" || sysCC["ttl"] != nil {
+		t.Fatalf("default system TTL should be 5m ephemeral, got %v", sysCC)
 	}
 }
 

@@ -136,7 +136,7 @@ func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byt
 	}
 	body := anthropicReq{
 		Model:         p.cfg.Model,
-		Messages:      buildAnthropicMessages(cleanMsgs, msgBudget),
+		Messages:      buildAnthropicMessages(cleanMsgs, msgBudget, staticTTL),
 		Tools:         tools,
 		MaxTokens:     maxTok,
 		Temperature:   temp,
@@ -159,7 +159,7 @@ func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byt
 
 const maxAnthropicCacheBreakpoints = 4
 
-func buildAnthropicMessages(msgs []Message, bpBudget int) []anthropicMessage {
+func buildAnthropicMessages(msgs []Message, bpBudget int, ttl string) []anthropicMessage {
 	out := make([]anthropicMessage, len(msgs))
 	for i, m := range msgs {
 		blocks := make([]anthropicContentBlock, len(m.Content))
@@ -191,7 +191,7 @@ func buildAnthropicMessages(msgs []Message, bpBudget int) []anthropicMessage {
 			anchor = 0
 		}
 		for idx := anchor; idx >= 0; idx-- {
-			if markLastCacheableBlock(&out[idx]) {
+			if markLastCacheableBlock(&out[idx], ttl) {
 				used++
 				break
 			}
@@ -199,7 +199,7 @@ func buildAnthropicMessages(msgs []Message, bpBudget int) []anthropicMessage {
 	}
 	if used < bpBudget {
 		for idx := stableEnd; idx >= 0; idx-- {
-			if markLastCacheableBlock(&out[idx]) {
+			if markLastCacheableBlock(&out[idx], ttl) {
 				break
 			}
 		}
@@ -217,7 +217,7 @@ func hasCacheableBlock(m *anthropicMessage) bool {
 	return false
 }
 
-func markLastCacheableBlock(m *anthropicMessage) bool {
+func markLastCacheableBlock(m *anthropicMessage, ttl string) bool {
 	for j := len(m.Content) - 1; j >= 0; j-- {
 		b := m.Content[j]
 		if b.CacheSkip || b.Type == BlockThinking || (b.Type == BlockText && b.Text == "") {
@@ -226,7 +226,7 @@ func markLastCacheableBlock(m *anthropicMessage) bool {
 		if b.CacheControl != nil {
 			return false
 		}
-		m.Content[j].CacheControl = map[string]any{"type": "ephemeral"}
+		m.Content[j].CacheControl = ephemeralCacheControl(ttl)
 		return true
 	}
 	return false
